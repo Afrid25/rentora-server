@@ -233,8 +233,8 @@ const buildPublicFilter = (query) => {
   return { filter };
 };
 
-// Details page: everything the renter needs, owner info without the internal id
-const DETAIL_FIELDS = 'name description category price rentalType location quantity image terms condition brand model owner.name owner.email owner.image createdAt';
+// Details page: everything the renter needs, plus status for the owner/admin banner
+const DETAIL_FIELDS = 'name description category price rentalType location quantity image terms condition brand model status owner.name owner.email owner.image createdAt';
 
 /* ---------- Booking helpers ---------- */
 
@@ -350,7 +350,9 @@ app.get('/equipment/featured', async (req, res) => {
   }
 });
 
-// GET /equipment/:id -> details page (logged-in users only, approved items only)
+// GET /equipment/:id -> details page (logged-in users only).
+// Approved items: everyone. Pending/Rejected: only the item's owner or an admin;
+// for anyone else it looks like it does not exist (404).
 app.get('/equipment/:id', verifyToken, async (req, res) => {
   const { id } = req.params;
   if (!mongoose.isObjectIdOrHexString(id)) {
@@ -358,11 +360,21 @@ app.get('/equipment/:id', verifyToken, async (req, res) => {
   }
 
   try {
-    const equipment = await Equipment.findOne({ _id: id, status: 'Approved' }).select(DETAIL_FIELDS).lean();
+    const equipment = await Equipment.findById(id).select(`${DETAIL_FIELDS} owner.id`).lean();
     if (!equipment) {
       return res.status(404).json({ message: 'Equipment not found' });
     }
-    res.json(equipment);
+
+    if (equipment.status !== 'Approved') {
+      const isOwner = equipment.owner.id === req.user.id;
+      if (!isOwner && !(await isAdminUser(req.user.id))) {
+        return res.status(404).json({ message: 'Equipment not found' });
+      }
+    }
+
+    // The owner's internal id stays on the server
+    const { id: ownerId, ...owner } = equipment.owner;
+    res.json({ ...equipment, owner });
   } catch (error) {
     console.error('Equipment details failed:', error.message);
     res.status(500).json({ message: 'Could not load this equipment. Please try again.' });
