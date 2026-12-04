@@ -125,6 +125,14 @@ const verifyOwner = (req, res, next) => {
   next();
 };
 
+// Use after verifyToken. Renters are "customer" accounts.
+const verifyRenter = (req, res, next) => {
+  if (req.user?.role !== 'customer') {
+    return res.status(403).json({ message: 'Forbidden: only customer accounts can book equipment' });
+  }
+  next();
+};
+
 // Use after verifyToken. Reads the role from the database, so a demoted admin
 // loses access right away even if their token still says "admin".
 const verifyAdmin = async (req, res, next) => {
@@ -166,12 +174,229 @@ const pickEquipmentFields = (body = {}) => {
 // First readable message from a mongoose validation error
 const getValidationMessage = (error) => Object.values(error.errors)[0]?.message || 'Please check the form';
 
+// Public listing: only what a card needs (no owner email, terms etc.)
+const PUBLIC_CARD_FIELDS = 'name category image price rentalType location quantity createdAt';
+const PUBLIC_SORTS = {
+  newest: { createdAt: -1 },
+  price_asc: { price: 1, createdAt: -1 },
+  price_desc: { price: -1, createdAt: -1 },
+};
+const DEFAULT_LIMIT = 9;
+const MAX_LIMIT = 50;
+
+// Text from the URL is used inside a regex, so escape characters like ( . *
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const toPositiveInt = (value, fallback) => {
+  const number = Number.parseInt(value, 10);
+  return Number.isInteger(number) && number > 0 ? number : fallback;
+};
+
+// Turns ?search=&location=&category=... into a mongo filter.
+// Returns { error } for values that are clearly wrong, so the client gets a 400.
+const buildPublicFilter = (query) => {
+  const filter = { status: 'Approved' };
+  const search = typeof query.search === 'string' ? query.search.trim() : '';
+  const location = typeof query.location === 'string' ? query.location.trim() : '';
+
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search.slice(0, 80)), 'i');
+    filter.$or = [{ name: pattern }, { location: pattern }];
+  }
+  if (location) filter.location = new RegExp(escapeRegex(location.slice(0, 80)), 'i');
+
+  if (query.category) {
+    if (!CATEGORIES.includes(query.category)) return { error: 'Choose a valid category' };
+    filter.category = query.category;
+  }
+  if (query.rentalType) {
+    if (!RENTAL_TYPES.includes(query.rentalType)) return { error: 'Choose a valid rental type' };
+    filter.rentalType = query.rentalType;
+  }
+
+  const minPrice = query.minPrice ? Number(query.minPrice) : undefined;
+  const maxPrice = query.maxPrice ? Number(query.maxPrice) : undefined;
+  if ([minPrice, maxPrice].some((price) => price !== undefined && (!Number.isFinite(price) || price < 0))) {
+    return { error: 'Price must be a positive number' };
+  }
+  if (minPrice !== undefined && maxPrice !== undefined && minPrice > maxPrice) {
+    return { error: 'Min price cannot be more than max price' };
+  }
+  if (minPrice !== undefined || maxPrice !== undefined) {
+    filter.price = {};
+    if (minPrice !== undefined) filter.price.$gte = minPrice;
+    if (maxPrice !== undefined) filter.price.$lte = maxPrice;
+  }
+
+  if (query.available === 'true') filter.quantity = { $gt: 0 };
+
+  return { filter };
+};
+
+// Details page: everything the renter needs, owner info without the internal id
+const DETAIL_FIELDS = 'name description category price rentalType location quantity image terms condition brand model owner.name owner.email owner.image createdAt';
+
+/* ---------- Booking helpers ---------- */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_RENTAL_DAYS = 365;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+// "2026-12-10" -> Date at 00:00 UTC, or null if it is not a real date
+const parseDay = (value) => {
+  if (typeof value !== 'string' || !DATE_PATTERN.test(value)) return null;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : date;
+};
+
+// Same rule as the client: whole days between the dates, at least 1
+const countRentalDays = (start, end) => Math.max(1, Math.ceil((end - start) / DAY_MS));
+
+// Daily = days, Weekly = started weeks, Monthly = started 30-day months
+const countRentalUnits = (rentalType, days) => {
+  if (rentalType === 'Weekly') return Math.ceil(days / 7);
+  if (rentalType === 'Monthly') return Math.ceil(days / 30);
+  return days;
+};
+
+// Checks the booking form body. Returns { error } or the parsed values.
+const parseBookingRequest = (body = {}) => {
+  const { equipmentId, quantity } = body;
+  if (!mongoose.isObjectIdOrHexString(equipmentId)) return { error: 'Invalid equipment id' };
+
+  const start = parseDay(body.startDate);
+  const end = parseDay(body.endDate);
+  if (!start || !end) return { error: 'Choose valid start and end dates' };
+
+  // One day of slack so a renter in a timezone ahead of UTC can still pick "today"
+  const yesterday = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`).getTime() - DAY_MS;
+  if (start.getTime() < yesterday) return { error: 'Start date cannot be in the past' };
+  if (end < start) return { error: 'End date cannot be before the start date' };
+  if (countRentalDays(start, end) > MAX_RENTAL_DAYS) return { error: 'A rental can be at most 365 days' };
+
+  if (!Number.isInteger(quantity) || quantity < 1) return { error: 'Quantity must be a whole number of at least 1' };
+
+  return { equipmentId, start, end, quantity };
+};
+
+// Units already taken in the date range by paid or confirmed bookings.
+// The bookings collection may not exist yet: then nothing is booked.
+const countBookedUnits = async (equipmentId, start, end) => {
+  const [result] = await mongoose.connection.db
+    .collection('bookings')
+    .aggregate([
+      {
+        $match: {
+          'equipment._id': { $in: [equipmentId, new mongoose.Types.ObjectId(equipmentId)] },
+          bookingStatus: { $ne: 'Cancelled' },
+          $or: [{ paymentStatus: 'Paid' }, { bookingStatus: 'Confirmed' }],
+          // Overlaps when it starts before our end and ends after our start
+          startDate: { $lte: end },
+          endDate: { $gte: start },
+        },
+      },
+      { $group: { _id: null, booked: { $sum: '$quantity' } } },
+    ])
+    .toArray();
+
+  return result?.booked || 0;
+};
+
 /* ============================================================
    Routes
    ============================================================ */
 
 app.get('/', (req, res) => {
   res.send('Rentora server is running');
+});
+
+// GET /equipment -> public All Equipment page (approved items only)
+// ?search&location&category&rentalType&minPrice&maxPrice&available=true&sort=newest|price_asc|price_desc&page&limit
+app.get('/equipment', async (req, res) => {
+  const { filter, error } = buildPublicFilter(req.query);
+  if (error) return res.status(400).json({ message: error });
+
+  const sort = Object.hasOwn(PUBLIC_SORTS, req.query.sort) ? PUBLIC_SORTS[req.query.sort] : PUBLIC_SORTS.newest;
+  const limit = Math.min(toPositiveInt(req.query.limit, DEFAULT_LIMIT), MAX_LIMIT);
+  const page = toPositiveInt(req.query.page, 1);
+
+  try {
+    const [items, total] = await Promise.all([
+      Equipment.find(filter).select(PUBLIC_CARD_FIELDS).sort(sort).skip((page - 1) * limit).limit(limit).lean(),
+      Equipment.countDocuments(filter),
+    ]);
+
+    res.json({ items, total, page, totalPages: Math.ceil(total / limit) });
+  } catch (err) {
+    console.error('Public equipment list failed:', err.message);
+    res.status(500).json({ message: 'Could not load equipment. Please try again.' });
+  }
+});
+
+// GET /equipment/featured -> home page: 6 newest approved items (card fields only)
+// Declared before /equipment/:id so "featured" is not read as an id
+app.get('/equipment/featured', async (req, res) => {
+  try {
+    const items = await Equipment.find({ status: 'Approved' })
+      .select(PUBLIC_CARD_FIELDS)
+      .sort({ createdAt: -1 })
+      .limit(6)
+      .lean();
+
+    res.json(items);
+  } catch (error) {
+    console.error('Featured equipment failed:', error.message);
+    res.status(500).json({ message: 'Could not load featured equipment.' });
+  }
+});
+
+// GET /equipment/:id -> details page (logged-in users only, approved items only)
+app.get('/equipment/:id', verifyToken, async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  try {
+    const equipment = await Equipment.findOne({ _id: id, status: 'Approved' }).select(DETAIL_FIELDS).lean();
+    if (!equipment) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+    res.json(equipment);
+  } catch (error) {
+    console.error('Equipment details failed:', error.message);
+    res.status(500).json({ message: 'Could not load this equipment. Please try again.' });
+  }
+});
+
+// POST /bookings/check-availability  body { equipmentId, startDate, endDate, quantity }
+// The total is always worked out here from the stored price, never taken from the client.
+app.post('/bookings/check-availability', verifyToken, verifyRenter, async (req, res) => {
+  const { error, equipmentId, start, end, quantity } = parseBookingRequest(req.body);
+  if (error) return res.status(400).json({ message: error });
+
+  try {
+    const equipment = await Equipment.findOne({ _id: equipmentId, status: 'Approved' })
+      .select('price rentalType quantity')
+      .lean();
+    if (!equipment) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+
+    const booked = await countBookedUnits(equipmentId, start, end);
+    const availableQuantity = Math.max(0, equipment.quantity - booked);
+    const rentalUnits = countRentalUnits(equipment.rentalType, countRentalDays(start, end));
+
+    res.json({
+      available: booked + quantity <= equipment.quantity,
+      availableQuantity,
+      rentalUnits,
+      totalAmount: rentalUnits * equipment.price * quantity,
+    });
+  } catch (err) {
+    console.error('Check availability failed:', err.message);
+    res.status(500).json({ message: 'Could not check availability. Please try again.' });
+  }
 });
 
 // POST /equipment -> owner adds a listing; it waits as "Pending" until an admin approves it
