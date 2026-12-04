@@ -435,6 +435,42 @@ app.get('/owner/equipment', verifyToken, verifyOwner, async (req, res) => {
   }
 });
 
+// PATCH /equipment/:id -> owner edits their own listing. Same field rules as POST /equipment;
+// status and owner are never taken from the body, and the item goes back to "Pending"
+// so an admin approves the new details.
+app.patch('/equipment/:id', verifyToken, verifyOwner, async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  const updates = pickEquipmentFields(req.body);
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ message: 'Nothing to update' });
+  }
+
+  try {
+    const equipment = await Equipment.findById(id);
+    if (!equipment) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+    if (equipment.owner.id !== req.user.id) {
+      return res.status(403).json({ message: 'Forbidden: you can only edit your own equipment' });
+    }
+
+    equipment.set({ ...updates, status: 'Pending' });
+    // save() runs the full schema validation, same as when the item was created
+    const saved = await equipment.save();
+    res.json(saved);
+  } catch (error) {
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ message: getValidationMessage(error) });
+    }
+    console.error('Update equipment failed:', error.message);
+    res.status(500).json({ message: 'Could not update equipment. Please try again.' });
+  }
+});
+
 // Query/body values ("pending") -> stored status ("Pending")
 const STATUS_BY_KEY = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
 const REVIEW_STATUSES = ['approved', 'rejected'];
