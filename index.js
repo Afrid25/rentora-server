@@ -133,20 +133,20 @@ const verifyRenter = (req, res, next) => {
   next();
 };
 
-// Use after verifyToken. Reads the role from the database, so a demoted admin
-// loses access right away even if their token still says "admin".
+// Reads the role from the database, so a demoted admin loses access right away
+// even if their token still says "admin".
+const isAdminUser = async (userId) => {
+  if (!mongoose.isObjectIdOrHexString(userId)) return false;
+  const user = await mongoose.connection.db
+    .collection('user')
+    .findOne({ _id: new mongoose.Types.ObjectId(userId) }, { projection: { role: 1 } });
+  return user?.role === 'admin';
+};
+
+// Use after verifyToken
 const verifyAdmin = async (req, res, next) => {
   try {
-    const userId = req.user?.id;
-    if (!mongoose.isObjectIdOrHexString(userId)) {
-      return res.status(403).json({ message: 'Forbidden: only admins can do this' });
-    }
-
-    const user = await mongoose.connection.db
-      .collection('user')
-      .findOne({ _id: new mongoose.Types.ObjectId(userId) }, { projection: { role: 1 } });
-
-    if (user?.role !== 'admin') {
+    if (!(await isAdminUser(req.user?.id))) {
       return res.status(403).json({ message: 'Forbidden: only admins can do this' });
     }
     next();
@@ -468,6 +468,32 @@ app.patch('/equipment/:id', verifyToken, verifyOwner, async (req, res) => {
     }
     console.error('Update equipment failed:', error.message);
     res.status(500).json({ message: 'Could not update equipment. Please try again.' });
+  }
+});
+
+// DELETE /equipment/:id -> the item's owner deletes their listing, or an admin deletes any listing
+app.delete('/equipment/:id', verifyToken, async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  try {
+    const equipment = await Equipment.findById(id).select('owner.id').lean();
+    if (!equipment) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+
+    const isOwner = req.user.role === 'owner' && equipment.owner.id === req.user.id;
+    if (!isOwner && !(await isAdminUser(req.user.id))) {
+      return res.status(403).json({ message: 'Forbidden: you can only delete your own equipment' });
+    }
+
+    await Equipment.deleteOne({ _id: id });
+    res.json({ message: 'Equipment deleted', deletedId: id });
+  } catch (error) {
+    console.error('Delete equipment failed:', error.message);
+    res.status(500).json({ message: 'Could not delete equipment. Please try again.' });
   }
 });
 
