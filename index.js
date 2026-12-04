@@ -125,6 +125,29 @@ const verifyOwner = (req, res, next) => {
   next();
 };
 
+// Use after verifyToken. Reads the role from the database, so a demoted admin
+// loses access right away even if their token still says "admin".
+const verifyAdmin = async (req, res, next) => {
+  try {
+    const userId = req.user?.id;
+    if (!mongoose.isObjectIdOrHexString(userId)) {
+      return res.status(403).json({ message: 'Forbidden: only admins can do this' });
+    }
+
+    const user = await mongoose.connection.db
+      .collection('user')
+      .findOne({ _id: new mongoose.Types.ObjectId(userId) }, { projection: { role: 1 } });
+
+    if (user?.role !== 'admin') {
+      return res.status(403).json({ message: 'Forbidden: only admins can do this' });
+    }
+    next();
+  } catch (error) {
+    console.error('Admin check failed:', error.message);
+    res.status(500).json({ message: 'Could not check your access. Please try again.' });
+  }
+};
+
 /* ============================================================
    Helpers
    ============================================================ */
@@ -172,6 +195,65 @@ app.post('/equipment', verifyToken, verifyOwner, async (req, res) => {
     }
     console.error('Add equipment failed:', error.message);
     res.status(500).json({ message: 'Could not add equipment. Please try again.' });
+  }
+});
+
+// Query/body values ("pending") -> stored status ("Pending")
+const STATUS_BY_KEY = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
+const REVIEW_STATUSES = ['approved', 'rejected'];
+const STATUS_ORDER = { Pending: 0, Approved: 1, Rejected: 2 };
+
+// GET /admin/equipment?status=pending|approved|rejected -> Pending first, then newest
+app.get('/admin/equipment', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const { status } = req.query;
+    const filter = {};
+
+    if (status !== undefined) {
+      const key = String(status).toLowerCase();
+      if (!STATUS_BY_KEY[key]) {
+        return res.status(400).json({ message: 'Status must be pending, approved or rejected' });
+      }
+      filter.status = STATUS_BY_KEY[key];
+    }
+
+    const items = await Equipment.find(filter).sort({ createdAt: -1 }).lean();
+    // Stable sort keeps "newest first" inside each status group
+    const sorted = [...items].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
+
+    res.json(sorted);
+  } catch (error) {
+    console.error('List equipment failed:', error.message);
+    res.status(500).json({ message: 'Could not load equipment. Please try again.' });
+  }
+});
+
+// PATCH /admin/equipment/:id/status  body { status: "approved" | "rejected" }
+app.patch('/admin/equipment/:id/status', verifyToken, verifyAdmin, async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  const key = typeof req.body?.status === 'string' ? req.body.status.toLowerCase() : '';
+  if (!REVIEW_STATUSES.includes(key)) {
+    return res.status(400).json({ message: 'Status must be approved or rejected' });
+  }
+
+  try {
+    const equipment = await Equipment.findByIdAndUpdate(
+      id,
+      { status: STATUS_BY_KEY[key] },
+      { returnDocument: 'after', runValidators: true }
+    );
+
+    if (!equipment) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+    res.json(equipment);
+  } catch (error) {
+    console.error('Update equipment status failed:', error.message);
+    res.status(500).json({ message: 'Could not update the status. Please try again.' });
   }
 });
 
