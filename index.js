@@ -423,6 +423,18 @@ app.post('/equipment', verifyToken, verifyOwner, async (req, res) => {
   }
 });
 
+// GET /owner/equipment -> owner dashboard: only this owner's listings, every status, newest first.
+// POST /equipment saves owner.id = req.user.id, so the same token id finds them here.
+app.get('/owner/equipment', verifyToken, verifyOwner, async (req, res) => {
+  try {
+    const items = await Equipment.find({ 'owner.id': req.user.id }).sort({ createdAt: -1 }).lean();
+    res.json(items);
+  } catch (error) {
+    console.error('Owner equipment failed:', error.message);
+    res.status(500).json({ message: 'Could not load your equipment. Please try again.' });
+  }
+});
+
 // Query/body values ("pending") -> stored status ("Pending")
 const STATUS_BY_KEY = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
 const REVIEW_STATUSES = ['approved', 'rejected'];
