@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import crypto from 'crypto';
+import Stripe from 'stripe';
 
 dotenv.config();
 
@@ -302,6 +303,102 @@ const countBookedUnits = async (equipmentId, start, end) => {
   return result?.booked || 0;
 };
 
+/* ---------- Payment helpers ---------- */
+
+// Created on first use, so the server still starts if the key is missing
+let stripeClient = null;
+const getStripe = () => {
+  if (!process.env.STRIPE_SECRET_KEY) throw new Error('STRIPE_SECRET_KEY is missing');
+  stripeClient ??= new Stripe(process.env.STRIPE_SECRET_KEY);
+  return stripeClient;
+};
+
+const bookingsCollection = () => mongoose.connection.db.collection('bookings');
+const paymentsCollection = () => mongoose.connection.db.collection('payments');
+
+// One booking and one payment per Stripe Checkout session, so refreshing the
+// success page (or two requests at once) can never save the same payment twice
+const createPaymentIndexes = () =>
+  Promise.all([
+    bookingsCollection().createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+    paymentsCollection().createIndex({ stripeSessionId: 1 }, { unique: true }),
+  ]);
+
+const isDuplicateKeyError = (error) => error?.code === 11000;
+const STRIPE_SESSION_PATTERN = /^cs_[A-Za-z0-9_]+$/;
+
+// What the client gets back: internal user ids stay on the server
+const toPublicBooking = ({ customer: { id: customerId, ...customer }, owner: { id: ownerId, ...owner }, ...booking }) => ({
+  ...booking,
+  customer,
+  owner,
+});
+
+// Builds the booking from the paid Checkout session. The form values were put in
+// the session metadata by the client's /api/checkout_sessions route.
+const buildBooking = async (session, user) => {
+  const meta = session.metadata || {};
+  const start = parseDay(meta.startDate);
+  const end = parseDay(meta.endDate);
+  const quantity = Number.parseInt(meta.quantity, 10);
+  if (!mongoose.isObjectIdOrHexString(meta.equipmentId) || !start || !end || !(quantity > 0)) {
+    return { error: 'Payment details are incomplete', status: 400 };
+  }
+
+  const equipment = await Equipment.findById(meta.equipmentId).select('name image category owner').lean();
+  if (!equipment) {
+    return { error: 'This equipment no longer exists. Please contact us with your payment reference.', status: 404 };
+  }
+
+  const account = mongoose.isObjectIdOrHexString(user.id)
+    ? await mongoose.connection.db
+        .collection('user')
+        .findOne({ _id: new mongoose.Types.ObjectId(user.id) }, { projection: { image: 1 } })
+    : null;
+
+  const now = new Date();
+  return {
+    booking: {
+      equipment: { _id: equipment._id, name: equipment.name, image: equipment.image, category: equipment.category },
+      customer: { id: user.id, name: user.name, email: user.email, image: account?.image || '', phone: meta.phone || '' },
+      owner: { ...equipment.owner },
+      startDate: start,
+      endDate: end,
+      quantity,
+      // What Stripe actually charged, in taka (Stripe counts in poisha)
+      totalAmount: session.amount_total / 100,
+      deliveryAddress: meta.address || '',
+      notes: meta.notes || '',
+      paymentStatus: 'Paid',
+      bookingStatus: 'Confirmed',
+      stripeSessionId: session.id,
+      createdAt: now,
+      updatedAt: now,
+    },
+  };
+};
+
+// Saves the transaction in the payments collection (once per session)
+const savePayment = (session, booking) =>
+  paymentsCollection().updateOne(
+    { stripeSessionId: session.id },
+    {
+      $setOnInsert: {
+        bookingId: booking._id,
+        stripeSessionId: session.id,
+        paymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
+        amount: booking.totalAmount,
+        currency: session.currency,
+        status: 'Paid',
+        equipmentId: booking.equipment._id,
+        customer: { id: booking.customer.id, name: booking.customer.name, email: booking.customer.email },
+        owner: { id: booking.owner.id, name: booking.owner.name, email: booking.owner.email },
+        createdAt: new Date(),
+      },
+    },
+    { upsert: true }
+  );
+
 /* ============================================================
    Routes
    ============================================================ */
@@ -408,6 +505,57 @@ app.post('/bookings/check-availability', verifyToken, verifyRenter, async (req, 
   } catch (err) {
     console.error('Check availability failed:', err.message);
     res.status(500).json({ message: 'Could not check availability. Please try again.' });
+  }
+});
+
+// POST /payments/confirm  body { sessionId }
+// Called by the payment success page after Stripe Checkout. Asks Stripe whether the
+// session is really paid (never trusts the browser), then saves the booking and the
+// payment. Safe to call again: a session that is already saved returns its booking.
+app.post('/payments/confirm', verifyToken, verifyRenter, async (req, res) => {
+  const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+  if (!STRIPE_SESSION_PATTERN.test(sessionId)) {
+    return res.status(400).json({ message: 'Invalid payment session' });
+  }
+
+  try {
+    const existing = await bookingsCollection().findOne({ stripeSessionId: sessionId });
+    if (existing) {
+      if (existing.customer.id !== req.user.id) {
+        return res.status(403).json({ message: 'This payment belongs to another account' });
+      }
+      return res.json(toPublicBooking(existing));
+    }
+
+    const session = await getStripe().checkout.sessions.retrieve(sessionId);
+    if (session.payment_status !== 'paid') {
+      return res.status(400).json({ message: 'This payment is not completed yet' });
+    }
+    if (session.metadata?.customerId !== req.user.id) {
+      return res.status(403).json({ message: 'This payment belongs to another account' });
+    }
+
+    const { booking, error, status } = await buildBooking(session, req.user);
+    if (error) return res.status(status).json({ message: error });
+
+    let saved;
+    try {
+      const { insertedId } = await bookingsCollection().insertOne(booking);
+      saved = { ...booking, _id: insertedId };
+    } catch (insertError) {
+      // Another request for the same session saved it a moment earlier
+      if (!isDuplicateKeyError(insertError)) throw insertError;
+      return res.json(toPublicBooking(await bookingsCollection().findOne({ stripeSessionId: sessionId })));
+    }
+
+    await savePayment(session, saved);
+    res.status(201).json(toPublicBooking(saved));
+  } catch (error) {
+    if (error.type === 'StripeInvalidRequestError') {
+      return res.status(404).json({ message: 'Payment session not found' });
+    }
+    console.error('Confirm payment failed:', error.message);
+    res.status(500).json({ message: 'Could not confirm your payment. Please refresh this page.' });
   }
 });
 
@@ -577,6 +725,7 @@ const startServer = async () => {
     // Same database as the client (BetterAuth users + equipment live in rentoradb)
     await mongoose.connect(process.env.MONGODB_URI, { dbName: 'rentoradb' });
     console.log('MongoDB connected');
+    await createPaymentIndexes();
 
     app.listen(port, () => {
       console.log(`Rentora server running on port ${port}`);
