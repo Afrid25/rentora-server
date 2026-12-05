@@ -595,6 +595,16 @@ app.get('/owner/rentals', verifyToken, verifyOwner, async (req, res) => {
   }
 });
 
+// GET /admin/rentals -> admin dashboard: every booking on the platform
+app.get('/admin/rentals', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    res.json(await listBookings({}));
+  } catch (error) {
+    console.error('Admin rentals failed:', error.message);
+    res.status(500).json({ message: 'Could not load rentals. Please try again.' });
+  }
+});
+
 // POST /equipment -> owner adds a listing; it waits as "Pending" until an admin approves it
 app.post('/equipment', verifyToken, verifyOwner, async (req, res) => {
   try {
