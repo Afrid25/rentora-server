@@ -318,11 +318,27 @@ const paymentsCollection = () => mongoose.connection.db.collection('payments');
 
 // One booking and one payment per Stripe Checkout session, so refreshing the
 // success page (or two requests at once) can never save the same payment twice
+// The other two make the "my rentals" / "owner rentals" lists fast.
 const createPaymentIndexes = () =>
   Promise.all([
     bookingsCollection().createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
     paymentsCollection().createIndex({ stripeSessionId: 1 }, { unique: true }),
+    bookingsCollection().createIndex({ 'customer.id': 1, createdAt: -1 }),
+    bookingsCollection().createIndex({ 'owner.id': 1, createdAt: -1 }),
   ]);
+
+// Rental tables show the newest bookings; this cap keeps one request small
+const MAX_BOOKINGS_LIST = 500;
+
+// Newest first, without internal ids. filter = {} lists every booking (admin).
+const listBookings = async (filter) => {
+  const bookings = await bookingsCollection()
+    .find(filter)
+    .sort({ createdAt: -1 })
+    .limit(MAX_BOOKINGS_LIST)
+    .toArray();
+  return bookings.map(toPublicBooking);
+};
 
 const isDuplicateKeyError = (error) => error?.code === 11000;
 const STRIPE_SESSION_PATTERN = /^cs_[A-Za-z0-9_]+$/;
@@ -556,6 +572,16 @@ app.post('/payments/confirm', verifyToken, verifyRenter, async (req, res) => {
     }
     console.error('Confirm payment failed:', error.message);
     res.status(500).json({ message: 'Could not confirm your payment. Please refresh this page.' });
+  }
+});
+
+// GET /bookings/me -> customer dashboard "My Rentals": only this customer's bookings
+app.get('/bookings/me', verifyToken, verifyRenter, async (req, res) => {
+  try {
+    res.json(await listBookings({ 'customer.id': req.user.id }));
+  } catch (error) {
+    console.error('My bookings failed:', error.message);
+    res.status(500).json({ message: 'Could not load your rentals. Please try again.' });
   }
 });
 
