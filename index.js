@@ -626,6 +626,123 @@ app.get('/admin/rentals', verifyToken, verifyAdmin, async (req, res) => {
   }
 });
 
+/* ---------- Analytics (dashboard overview pages) ---------- */
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const CHART_MONTHS = 12;
+const ROLES = ['customer', 'owner', 'admin'];
+
+const startOfTodayUtc = () => new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
+
+// Paid and not cancelled: money that really came in
+const PAID_BOOKING = { paymentStatus: 'Paid', bookingStatus: { $ne: 'Cancelled' } };
+
+// THE "completed rental" rule, used by every stat: a paid, not cancelled booking
+// whose last rental day is over (endDate is stored as that day at 00:00 UTC).
+const completedBookingMatch = () => ({ ...PAID_BOOKING, endDate: { $lt: startOfTodayUtc() } });
+
+// The last 12 calendar months (UTC), oldest first: [{ key: "2026-01", month: "Jan", year: 2026 }, ...]
+const lastMonths = () => {
+  const now = new Date();
+  return Array.from({ length: CHART_MONTHS }, (_, index) => {
+    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (CHART_MONTHS - 1 - index), 1));
+    const month = date.getUTCMonth();
+    return { key: `${date.getUTCFullYear()}-${String(month + 1).padStart(2, '0')}`, month: MONTH_NAMES[month], year: date.getUTCFullYear(), start: date };
+  });
+};
+
+// Groups bookings by the month they were made. valueExpr: { $sum: 1 } counts, { $sum: '$totalAmount' } adds money.
+// Months with no bookings come back as 0, so the chart always has 12 bars.
+const monthlyBookingSeries = async (match, valueExpr) => {
+  const months = lastMonths();
+  const groups = await bookingsCollection()
+    .aggregate([
+      { $match: { ...match, createdAt: { $gte: months[0].start } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } }, value: valueExpr } },
+    ])
+    .toArray();
+
+  const valueByKey = Object.fromEntries(groups.map(({ _id, value }) => [_id, value]));
+  return months.map(({ key, month, year }) => ({ month, year, value: valueByKey[key] || 0 }));
+};
+
+// Sum of one field over the matching documents (0 when there are none)
+const sumField = async (collection, match, field) => {
+  const [result] = await collection.aggregate([{ $match: match }, { $group: { _id: null, total: { $sum: `$${field}` } } }]).toArray();
+  return result?.total || 0;
+};
+
+// [{ _id: "Pending", count: 2 }, ...] -> { Pending: 2, Approved: 0, Rejected: 0 }
+const toCounts = (groups, keys, fallbackKey) => {
+  const counts = Object.fromEntries(keys.map((key) => [key, 0]));
+  groups.forEach(({ _id, count }) => {
+    const key = keys.includes(_id) ? _id : fallbackKey;
+    counts[key] += count;
+  });
+  return counts;
+};
+
+// GET /admin/stats -> platform totals for the admin overview
+app.get('/admin/stats', verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const [roleGroups, totalEquipment, pendingApprovals, totalBookings, completedRentals, totalRevenue, monthlyBookings] =
+      await Promise.all([
+        mongoose.connection.db.collection('user').aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]).toArray(),
+        Equipment.countDocuments(),
+        Equipment.countDocuments({ status: 'Pending' }),
+        bookingsCollection().countDocuments(),
+        bookingsCollection().countDocuments(completedBookingMatch()),
+        sumField(paymentsCollection(), { status: 'Paid' }, 'amount'),
+        monthlyBookingSeries({}, { $sum: 1 }),
+      ]);
+
+    // Accounts without a valid role are customers (same rule as sign-up)
+    const usersByRole = toCounts(roleGroups, ROLES, 'customer');
+
+    res.json({
+      totalUsers: usersByRole.customer + usersByRole.owner + usersByRole.admin,
+      usersByRole,
+      totalEquipment,
+      totalBookings,
+      pendingApprovals,
+      completedRentals,
+      totalRevenue,
+      monthlyBookings,
+    });
+  } catch (error) {
+    console.error('Admin stats failed:', error.message);
+    res.status(500).json({ message: 'Could not load platform stats. Please try again.' });
+  }
+});
+
+// GET /owner/stats -> the logged-in owner's listings, rentals and earnings
+app.get('/owner/stats', verifyToken, verifyOwner, async (req, res) => {
+  const ownerId = req.user.id;
+  const ownBookings = { 'owner.id': ownerId };
+
+  try {
+    const [statusGroups, completedRentals, totalEarnings, monthlyEarnings] = await Promise.all([
+      Equipment.aggregate([{ $match: { 'owner.id': ownerId } }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
+      bookingsCollection().countDocuments({ ...ownBookings, ...completedBookingMatch() }),
+      sumField(bookingsCollection(), { ...ownBookings, ...PAID_BOOKING }, 'totalAmount'),
+      monthlyBookingSeries({ ...ownBookings, ...PAID_BOOKING }, { $sum: '$totalAmount' }),
+    ]);
+
+    const equipmentByStatus = toCounts(statusGroups, STATUSES, 'Pending');
+
+    res.json({
+      listedEquipment: equipmentByStatus.Pending + equipmentByStatus.Approved + equipmentByStatus.Rejected,
+      equipmentByStatus,
+      completedRentals,
+      totalEarnings,
+      monthlyEarnings,
+    });
+  } catch (error) {
+    console.error('Owner stats failed:', error.message);
+    res.status(500).json({ message: 'Could not load your stats. Please try again.' });
+  }
+});
+
 /* ---------- Favorites (customers only) ---------- */
 
 // Card fields shown in the Favorites table
