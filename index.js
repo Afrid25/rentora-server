@@ -975,6 +975,39 @@ app.get('/admin/equipment', verifyToken, verifyAdmin, async (req, res) => {
   }
 });
 
+// PATCH /admin/equipment/:id -> admin edits any listing. Same field rules as the owner's
+// PATCH /equipment/:id, but the status stays as it is (no re-approval needed) and
+// status / owner are never taken from the body.
+app.patch('/admin/equipment/:id', verifyToken, verifyAdmin, async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  const updates = pickEquipmentFields(req.body);
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ message: 'Nothing to update' });
+  }
+
+  try {
+    const equipment = await Equipment.findById(id);
+    if (!equipment) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+
+    equipment.set(updates);
+    // save() runs the full schema validation, same as when the item was created
+    const saved = await equipment.save();
+    res.json(saved);
+  } catch (error) {
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ message: getValidationMessage(error) });
+    }
+    console.error('Admin update equipment failed:', error.message);
+    res.status(500).json({ message: 'Could not update equipment. Please try again.' });
+  }
+});
+
 // PATCH /admin/equipment/:id/status  body { status: "approved" | "rejected" }
 app.patch('/admin/equipment/:id/status', verifyToken, verifyAdmin, async (req, res) => {
   const { id } = req.params;
