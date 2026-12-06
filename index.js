@@ -62,6 +62,27 @@ const equipmentSchema = new mongoose.Schema(
 const Equipment = mongoose.model('Equipment', equipmentSchema);
 
 /* ============================================================
+   Favorite model
+   ============================================================ */
+
+// One row per saved item. Equipment details are read live from the equipment
+// collection, so a favorite always shows the current name/price.
+const favoriteSchema = new mongoose.Schema(
+  {
+    customerId: { type: String, required: true },
+    equipmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Equipment', required: true },
+  },
+  { timestamps: { createdAt: true, updatedAt: false }, collection: 'favorites' }
+);
+
+// The same customer can save the same item only once
+favoriteSchema.index({ customerId: 1, equipmentId: 1 }, { unique: true });
+// "My favorites" list, newest first
+favoriteSchema.index({ customerId: 1, createdAt: -1 });
+
+const Favorite = mongoose.model('Favorite', favoriteSchema);
+
+/* ============================================================
    Auth middlewares
    ============================================================ */
 
@@ -129,7 +150,7 @@ const verifyOwner = (req, res, next) => {
 // Use after verifyToken. Renters are "customer" accounts.
 const verifyRenter = (req, res, next) => {
   if (req.user?.role !== 'customer') {
-    return res.status(403).json({ message: 'Forbidden: only customer accounts can book equipment' });
+    return res.status(403).json({ message: 'Forbidden: only customer accounts can do this' });
   }
   next();
 };
@@ -605,6 +626,108 @@ app.get('/admin/rentals', verifyToken, verifyAdmin, async (req, res) => {
   }
 });
 
+/* ---------- Favorites (customers only) ---------- */
+
+// Card fields shown in the Favorites table
+const FAVORITE_EQUIPMENT_FIELDS = { _id: 1, name: 1, image: 1, category: 1, price: 1, rentalType: 1, location: 1 };
+
+// POST /favorites  body { equipmentId } -> saves an approved item.
+// Saving the same item again returns the existing favorite instead of an error.
+app.post('/favorites', verifyToken, verifyRenter, async (req, res) => {
+  const equipmentId = req.body?.equipmentId;
+  if (!mongoose.isObjectIdOrHexString(equipmentId)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  const owned = { customerId: req.user.id, equipmentId };
+
+  try {
+    const isApproved = await Equipment.exists({ _id: equipmentId, status: 'Approved' });
+    if (!isApproved) {
+      return res.status(404).json({ message: 'Equipment not found' });
+    }
+
+    const existing = await Favorite.findOne(owned).lean();
+    if (existing) return res.json(existing);
+
+    try {
+      const favorite = await Favorite.create(owned);
+      res.status(201).json(favorite);
+    } catch (createError) {
+      // Two clicks at once: the other request saved it a moment earlier
+      if (!isDuplicateKeyError(createError)) throw createError;
+      res.json(await Favorite.findOne(owned).lean());
+    }
+  } catch (error) {
+    console.error('Add favorite failed:', error.message);
+    res.status(500).json({ message: 'Could not save this equipment. Please try again.' });
+  }
+});
+
+// GET /favorites/me -> this customer's favorites with equipment info, newest first.
+// Items that were deleted (or are no longer approved) are left out.
+app.get('/favorites/me', verifyToken, verifyRenter, async (req, res) => {
+  try {
+    const favorites = await Favorite.aggregate([
+      { $match: { customerId: req.user.id } },
+      { $sort: { createdAt: -1 } },
+      { $limit: MAX_BOOKINGS_LIST },
+      {
+        $lookup: {
+          from: 'equipment',
+          localField: 'equipmentId',
+          foreignField: '_id',
+          pipeline: [{ $match: { status: 'Approved' } }, { $project: FAVORITE_EQUIPMENT_FIELDS }],
+          as: 'equipment',
+        },
+      },
+      // No match -> empty array -> the row is dropped
+      { $unwind: '$equipment' },
+      { $project: { _id: 1, createdAt: 1, equipment: 1 } },
+    ]);
+
+    res.json(favorites);
+  } catch (error) {
+    console.error('My favorites failed:', error.message);
+    res.status(500).json({ message: 'Could not load your favorites. Please try again.' });
+  }
+});
+
+// GET /favorites/check/:equipmentId -> { saved } for the details page button
+app.get('/favorites/check/:equipmentId', verifyToken, verifyRenter, async (req, res) => {
+  const { equipmentId } = req.params;
+  if (!mongoose.isObjectIdOrHexString(equipmentId)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  try {
+    const saved = await Favorite.exists({ customerId: req.user.id, equipmentId });
+    res.json({ saved: Boolean(saved) });
+  } catch (error) {
+    console.error('Check favorite failed:', error.message);
+    res.status(500).json({ message: 'Could not check your favorites.' });
+  }
+});
+
+// DELETE /favorites/:equipmentId -> removes the item from this customer's favorites only
+app.delete('/favorites/:equipmentId', verifyToken, verifyRenter, async (req, res) => {
+  const { equipmentId } = req.params;
+  if (!mongoose.isObjectIdOrHexString(equipmentId)) {
+    return res.status(400).json({ message: 'Invalid equipment id' });
+  }
+
+  try {
+    const { deletedCount } = await Favorite.deleteOne({ customerId: req.user.id, equipmentId });
+    if (deletedCount === 0) {
+      return res.status(404).json({ message: 'This item is not in your favorites' });
+    }
+    res.json({ message: 'Removed from favorites', equipmentId });
+  } catch (error) {
+    console.error('Remove favorite failed:', error.message);
+    res.status(500).json({ message: 'Could not remove this favorite. Please try again.' });
+  }
+});
+
 // POST /equipment -> owner adds a listing; it waits as "Pending" until an admin approves it
 app.post('/equipment', verifyToken, verifyOwner, async (req, res) => {
   try {
@@ -696,6 +819,8 @@ app.delete('/equipment/:id', verifyToken, async (req, res) => {
     }
 
     await Equipment.deleteOne({ _id: id });
+    // Nobody can rent a deleted item, so drop it from every favorites list too
+    await Favorite.deleteMany({ equipmentId: id });
     res.json({ message: 'Equipment deleted', deletedId: id });
   } catch (error) {
     console.error('Delete equipment failed:', error.message);
@@ -771,7 +896,7 @@ const startServer = async () => {
     // Same database as the client (BetterAuth users + equipment live in rentoradb)
     await mongoose.connect(process.env.MONGODB_URI, { dbName: 'rentoradb' });
     console.log('MongoDB connected');
-    await createPaymentIndexes();
+    await Promise.all([createPaymentIndexes(), Favorite.init()]);
 
     app.listen(port, () => {
       console.log(`Rentora server running on port ${port}`);
@@ -783,3 +908,5 @@ const startServer = async () => {
 };
 
 startServer();
+
+export default app;
